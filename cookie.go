@@ -45,14 +45,23 @@ func MakeSignature(value, secret string) string {
 }
 
 // SignCookieValueRaw returns `<value>.<base64HMAC>` without percent-encoding.
+// Returns an empty string if value or secret is empty (fail closed).
 func SignCookieValueRaw(value, secret string) string {
+	if value == "" || secret == "" {
+		return ""
+	}
 	return value + "." + MakeSignature(value, secret)
 }
 
 // SignCookieValue signs value using Better Auth / better-call's exact format:
 // `encodeURIComponent(value + "." + base64(HMAC-SHA256(secret, value)))`.
+// Returns an empty string if value or secret is empty (fail closed).
 func SignCookieValue(value, secret string) string {
-	return EncodeURIComponent(SignCookieValueRaw(value, secret))
+	raw := SignCookieValueRaw(value, secret)
+	if raw == "" {
+		return ""
+	}
+	return EncodeURIComponent(raw)
 }
 
 // VerifyCookieValue decodes and verifies a Better Auth / better-call signed

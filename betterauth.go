@@ -13,6 +13,7 @@ package betterauth
 import (
 	"context"
 	"net/http"
+	"slices"
 	"strings"
 
 	laravel "go.laravel.com"
@@ -103,7 +104,25 @@ func From(ctx context.Context) *Service {
 
 // Config returns a copy of the resolved configuration (note: callers should
 // avoid logging Secret).
-func (s *Service) Config() Config { return s.cfg }
+func (s *Service) Config() Config {
+	cp := s.cfg
+	cp.AllowedRoles = slices.Clone(s.cfg.AllowedRoles)
+	cp.AllowedPlans = slices.Clone(s.cfg.AllowedPlans)
+	return cp
+}
+
+// ImportConfig builds an ImportConfig honoring the service's configured
+// AllowedRoles and AllowedPlans allowlists.
+func (s *Service) ImportConfig() ImportConfig {
+	cfg := DefaultImportConfig()
+	if len(s.cfg.AllowedRoles) > 0 {
+		cfg.AllowedRoles = slices.Clone(s.cfg.AllowedRoles)
+	}
+	if len(s.cfg.AllowedPlans) > 0 {
+		cfg.AllowedPlans = slices.Clone(s.cfg.AllowedPlans)
+	}
+	return cfg
+}
 
 // VerifyPassword verifies plain against a bcrypt or Better Auth scrypt hash
 // using the service's concurrency limiter and target bcrypt cost.

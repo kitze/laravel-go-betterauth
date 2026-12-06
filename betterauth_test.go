@@ -373,3 +373,104 @@ func TestLaravelPackageRegistration(t *testing.T) {
 		t.Fatalf("status=%d body=%q", rec.Code, rec.Body.String())
 	}
 }
+
+func TestHardenedCookieSigningAndImporterEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	// 1. Empty secret must fail closed on signing rather than emitting HMAC("", token).
+	if got := betterauth.SignCookieValue("sess_abc", ""); got != "" {
+		t.Fatalf("SignCookieValue with empty secret = %q, want empty", got)
+	}
+	if got := betterauth.SignCookieValueRaw("sess_abc", ""); got != "" {
+		t.Fatalf("SignCookieValueRaw with empty secret = %q, want empty", got)
+	}
+	if c := betterauth.NewSessionCookie("better-auth", "sess_abc", "", betterauth.CookieOptions{}); c.Value != "" {
+		t.Fatalf("NewSessionCookie with empty secret emitted value %q", c.Value)
+	}
+
+	// 2. Live ImportBundle with nil sink must return error rather than falsely reporting success.
+	apiKeyHash := betterauth.HashAPIKey("zts_live_overflow_test")
+	payload := `{
+		"users": [
+			{
+				"id": "ba_u_ext",
+				"email": "ext@example.com",
+				"polarExternalId": "billing-ext-1"
+			}
+		],
+		"apiKeys": [
+			{
+				"id": "ak_overflow",
+				"userId": "ba_u_ext",
+				"name": "OverflowKey",
+				"key": "` + apiKeyHash + `",
+				"enabled": true,
+				"rateLimitTimeWindow": 9223372036854775807
+			}
+		],
+		"todos": [
+			{
+				"id": "td_multiline",
+				"userId": "ba_u_ext",
+				"title": "Ship v0.1.1",
+				"description": "Step 1\nStep 2\tDetails"
+			}
+		]
+	}`
+	bundle, err := betterauth.ParseExportBundle([]byte(payload))
+	if err != nil {
+		t.Fatalf("ParseExportBundle: %v", err)
+	}
+
+	liveCfg := betterauth.DefaultImportConfig()
+	liveCfg.DryRun = false
+	if _, err := betterauth.ImportBundle(context.Background(), liveCfg, bundle, nil); err == nil {
+		t.Fatal("expected error when DryRun=false and sink=nil")
+	}
+
+	// 3. Polar external ID must populate PolarExternalID without corrupting PolarCustomerID.
+	// 4. RateLimitTimeWindowMS near MaxInt64 must clamp to 2147483647 without signed overflow.
+	// 5. Multiline todo descriptions with \n and \t must be preserved.
+	norm, _ := betterauth.NormalizeBundle(liveCfg, bundle)
+	if len(norm.Users) != 1 {
+		t.Fatalf("users len = %d, want 1", len(norm.Users))
+	}
+	if norm.Users[0].PolarExternalID != "billing-ext-1" || norm.Users[0].PolarCustomerID != "" {
+		t.Fatalf("Polar IDs wrong: ext=%q cust=%q", norm.Users[0].PolarExternalID, norm.Users[0].PolarCustomerID)
+	}
+	if len(norm.APIKeys) != 1 || norm.APIKeys[0].RateLimitWindowSecs == nil || *norm.APIKeys[0].RateLimitWindowSecs != 2_147_483_647 {
+		t.Fatalf("overflow rateLimitTimeWindow not clamped to 2147483647: %+v", norm.APIKeys)
+	}
+	if len(norm.Todos) != 1 || norm.Todos[0].Description != "Step 1\nStep 2\tDetails" {
+		t.Fatalf("multiline todo description lost: %+v", norm.Todos)
+	}
+
+	// 6. Service.ImportConfig honors configured AllowedRoles and AllowedPlans.
+	env := config.NewEnv(map[string]string{
+		"APP_ENV":        "testing",
+		"APP_KEY":        "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+		"SESSION_DRIVER": "memory",
+		"CACHE_STORE":    "memory",
+	})
+	svc := betterauth.New(func(c *betterauth.Config) {
+		c.AllowedRoles = []string{"user"}
+		c.AllowedPlans = []string{"free"}
+	})
+	app, err := laravel.New(laravel.Options{
+		Env:      env,
+		Config:   config.FromEnv(env),
+		Packages: []laravel.Package{svc},
+	})
+	if err != nil {
+		t.Fatalf("laravel.New: %v", err)
+	}
+	defer app.Close()
+
+	icfg := svc.ImportConfig()
+	normRestricted, _ := betterauth.NormalizeBundle(icfg, &betterauth.ExportBundle{
+		Users: []betterauth.ExportUserRecord{{ID: "u1", Email: "u1@example.com", Role: "superadmin", Plan: "pro"}},
+	})
+	if normRestricted.Users[0].Role != "user" || normRestricted.Users[0].Plan != "free" {
+		t.Fatalf("Service.ImportConfig did not restrict role/plan: %+v", normRestricted.Users[0])
+	}
+}

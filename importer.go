@@ -114,6 +114,7 @@ type ExportUserRecord struct {
 	Plan            string
 	Banned          bool
 	PolarCustomerID string
+	PolarExternalID string
 	CreatedAt       string
 	UpdatedAt       string
 }
@@ -153,7 +154,8 @@ func (u *ExportUserRecord) UnmarshalJSON(data []byte) error {
 	u.Role = raw.Role
 	u.Plan = raw.Plan
 	u.Banned = raw.Banned.Value
-	u.PolarCustomerID = firstNonEmpty(raw.PolarCustomerID, raw.PolarCustSnake, raw.PolarExternalID, raw.PolarExtSnake)
+	u.PolarCustomerID = firstNonEmpty(raw.PolarCustomerID, raw.PolarCustSnake)
+	u.PolarExternalID = firstNonEmpty(raw.PolarExternalID, raw.PolarExtSnake)
 	u.CreatedAt = firstNonEmpty(string(raw.CreatedAt), string(raw.CreatedAtSnake))
 	u.UpdatedAt = firstNonEmpty(string(raw.UpdatedAt), string(raw.UpdatedAtSnake))
 	return nil
@@ -687,7 +689,10 @@ func NormalizeBundle(cfg ImportConfig, bundle *ExportBundle) (*NormalizedBundle,
 		seenUsers[legacyID] = struct{}{}
 		seenEmails[email] = struct{}{}
 
-		polarExtID := legacyID
+		polarExtID := sanitizeOptionalText(rec.PolarExternalID, maxIDBytes)
+		if polarExtID == "" {
+			polarExtID = legacyID
+		}
 		polarCustID := sanitizeOptionalText(rec.PolarCustomerID, maxIDBytes)
 		out.Users = append(out.Users, NormalizedUser{
 			LegacyID:        legacyID,
@@ -738,7 +743,11 @@ func NormalizeBundle(cfg ImportConfig, bundle *ExportBundle) (*NormalizedBundle,
 		}
 		var windowSecs *int
 		if k.RateLimitTimeWindowMS != nil && *k.RateLimitTimeWindowMS > 0 {
-			secs := (*k.RateLimitTimeWindowMS + 999) / 1000
+			ms := *k.RateLimitTimeWindowMS
+			secs := ms / 1000
+			if ms%1000 != 0 {
+				secs++
+			}
 			if secs < 1 {
 				secs = 1
 			}
@@ -796,7 +805,7 @@ func NormalizeBundle(cfg ImportConfig, bundle *ExportBundle) (*NormalizedBundle,
 			ID:           sanitizeOptionalText(td.ID, maxIDBytes),
 			LegacyUserID: uid,
 			Title:        title,
-			Description:  sanitizeOptionalText(td.Description, 4096),
+			Description:  sanitizeMultilineText(td.Description, 4096),
 			Completed:    td.Completed,
 			Priority:     sanitizeOptionalText(td.Priority, 32),
 			DueDate:      sanitizeOptionalText(td.DueDate, 64),
@@ -851,7 +860,11 @@ type ImportSink interface {
 func ImportBundle(ctx context.Context, cfg ImportConfig, bundle *ExportBundle, sink ImportSink) (*ImportReport, error) {
 	normalized, report := NormalizeBundle(cfg, bundle)
 
-	if cfg.DryRun || sink == nil {
+	if !cfg.DryRun && sink == nil {
+		return report, fmt.Errorf("betterauth: import sink is required when DryRun is false")
+	}
+
+	if cfg.DryRun {
 		report.UsersImported = len(normalized.Users)
 		for _, u := range normalized.Users {
 			if u.ScryptHash != "" {
@@ -997,6 +1010,20 @@ func sanitizeOptionalText(raw string, maxBytes int) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || hasControlByte(trimmed) {
 		return ""
+	}
+	return strings.TrimRight(truncateUTF8(trimmed, maxBytes), " \t")
+}
+
+func sanitizeMultilineText(raw string, maxBytes int) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	for i := 0; i < len(trimmed); i++ {
+		b := trimmed[i]
+		if (b < 0x20 && b != '\n' && b != '\r' && b != '\t') || b == 0x7F {
+			return ""
+		}
 	}
 	return strings.TrimRight(truncateUTF8(trimmed, maxBytes), " \t")
 }

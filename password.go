@@ -150,6 +150,10 @@ func HashScrypt(plain, salt string) (string, error) {
 			return "", ErrInvalidScryptHash
 		}
 	}
+	sem := getDefaultScryptSem()
+	sem <- struct{}{}
+	defer func() { <-sem }()
+
 	dk, err := deriveBetterAuthScrypt(plain, salt)
 	if err != nil {
 		return "", fmt.Errorf("betterauth: scrypt derivation: %w", err)
