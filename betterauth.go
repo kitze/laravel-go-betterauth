@@ -140,13 +140,25 @@ func (s *Service) ExtractSessionToken(r *http.Request) (token, cookieName string
 	return ExtractSessionToken(r, s.cfg.CookiePrefix, s.cfg.Secret)
 }
 
-// NewSessionCookie creates a signed Better Auth session cookie using the
-// service's prefix, secret, and SecureCookies default.
+// NewSessionCookie creates a signed Better Auth session cookie (percent-encoded
+// for net/http http.SetCookie) using the service's prefix, secret, and
+// SecureCookies default. For go.laravel.com/web Response.WithCookie, use
+// NewSessionCookieRaw instead to avoid double-encoding `%3D` into `%253D`.
 func (s *Service) NewSessionCookie(token string, opts CookieOptions) *http.Cookie {
 	if !opts.Secure && s.cfg.SecureCookies {
 		opts.Secure = true
 	}
 	return NewSessionCookie(s.cfg.CookiePrefix, token, s.cfg.Secret, opts)
+}
+
+// NewSessionCookieRaw creates a signed Better Auth session cookie with an
+// unencoded `<token>.<base64HMAC>` value intended for go.laravel.com/web
+// Response.WithCookie (which percent-encodes cookie values once automatically).
+func (s *Service) NewSessionCookieRaw(token string, opts CookieOptions) *http.Cookie {
+	if !opts.Secure && s.cfg.SecureCookies {
+		opts.Secure = true
+	}
+	return NewSessionCookieRaw(s.cfg.CookiePrefix, token, s.cfg.Secret, opts)
 }
 
 // ClearSessionCookie builds an expired cookie clearing the session cookie.

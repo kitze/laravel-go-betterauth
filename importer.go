@@ -121,27 +121,27 @@ type ExportUserRecord struct {
 
 func (u *ExportUserRecord) UnmarshalJSON(data []byte) error {
 	var raw struct {
-		ID               string           `json:"id"`
-		LegacyID         string           `json:"legacyId"`
-		LegacyIDSnake    string           `json:"legacy_id"`
-		Email            string           `json:"email"`
-		EmailVerified    LenientBool      `json:"emailVerified"`
-		EmailVerSnake    LenientBool      `json:"email_verified"`
-		Name             string           `json:"name"`
-		Image            string           `json:"image"`
-		AvatarURL        string           `json:"avatarUrl"`
-		AvatarURLSnake   string           `json:"avatar_url"`
-		Role             string           `json:"role"`
-		Plan             string           `json:"plan"`
-		Banned           LenientBool      `json:"banned"`
-		PolarCustomerID  string           `json:"polarCustomerId"`
-		PolarCustSnake   string           `json:"polar_customer_id"`
-		PolarExternalID  string           `json:"polarExternalId"`
-		PolarExtSnake    string           `json:"polar_external_id"`
-		CreatedAt        LenientTimestamp `json:"createdAt"`
-		CreatedAtSnake   LenientTimestamp `json:"created_at"`
-		UpdatedAt        LenientTimestamp `json:"updatedAt"`
-		UpdatedAtSnake   LenientTimestamp `json:"updated_at"`
+		ID              string           `json:"id"`
+		LegacyID        string           `json:"legacyId"`
+		LegacyIDSnake   string           `json:"legacy_id"`
+		Email           string           `json:"email"`
+		EmailVerified   LenientBool      `json:"emailVerified"`
+		EmailVerSnake   LenientBool      `json:"email_verified"`
+		Name            string           `json:"name"`
+		Image           string           `json:"image"`
+		AvatarURL       string           `json:"avatarUrl"`
+		AvatarURLSnake  string           `json:"avatar_url"`
+		Role            string           `json:"role"`
+		Plan            string           `json:"plan"`
+		Banned          LenientBool      `json:"banned"`
+		PolarCustomerID string           `json:"polarCustomerId"`
+		PolarCustSnake  string           `json:"polar_customer_id"`
+		PolarExternalID string           `json:"polarExternalId"`
+		PolarExtSnake   string           `json:"polar_external_id"`
+		CreatedAt       LenientTimestamp `json:"createdAt"`
+		CreatedAtSnake  LenientTimestamp `json:"created_at"`
+		UpdatedAt       LenientTimestamp `json:"updatedAt"`
+		UpdatedAtSnake  LenientTimestamp `json:"updated_at"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
@@ -349,21 +349,21 @@ type ExportUserSecretRecord struct {
 
 func (s *ExportUserSecretRecord) UnmarshalJSON(data []byte) error {
 	var raw struct {
-		ID               string           `json:"id"`
-		UserID           string           `json:"userId"`
-		UserIDSnake      string           `json:"user_id"`
-		Provider         string           `json:"provider"`
-		Name             string           `json:"name"`
-		EncryptedValue   string           `json:"encryptedValue"`
-		EncryptedSnake   string           `json:"encrypted_value"`
-		Ciphertext       string           `json:"ciphertext"`
-		Last4            string           `json:"last4"`
-		KeyLast4         string           `json:"keyLast4"`
-		KeyLast4Snake    string           `json:"key_last4"`
-		CreatedAt        LenientTimestamp `json:"createdAt"`
-		CreatedAtSnake   LenientTimestamp `json:"created_at"`
-		UpdatedAt        LenientTimestamp `json:"updatedAt"`
-		UpdatedAtSnake   LenientTimestamp `json:"updated_at"`
+		ID             string           `json:"id"`
+		UserID         string           `json:"userId"`
+		UserIDSnake    string           `json:"user_id"`
+		Provider       string           `json:"provider"`
+		Name           string           `json:"name"`
+		EncryptedValue string           `json:"encryptedValue"`
+		EncryptedSnake string           `json:"encrypted_value"`
+		Ciphertext     string           `json:"ciphertext"`
+		Last4          string           `json:"last4"`
+		KeyLast4       string           `json:"keyLast4"`
+		KeyLast4Snake  string           `json:"key_last4"`
+		CreatedAt      LenientTimestamp `json:"createdAt"`
+		CreatedAtSnake LenientTimestamp `json:"created_at"`
+		UpdatedAt      LenientTimestamp `json:"updatedAt"`
+		UpdatedAtSnake LenientTimestamp `json:"updated_at"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
@@ -498,20 +498,20 @@ type NormalizedSocialAccount struct {
 
 // NormalizedAPIKey is a validated Better Auth API key preserving its policy.
 type NormalizedAPIKey struct {
-	ID                   string
-	LegacyUserID         string
-	Name                 string
-	Prefix               string
-	Start                string
-	KeyHash              string
-	Enabled              bool
-	RateLimitEnabled     bool
-	RateLimitMax         *int
-	RateLimitWindowSecs  *int
-	RequestCount         int64
-	Remaining            *int64
-	ExpiresAt            string
-	Permissions          json.RawMessage
+	ID                  string
+	LegacyUserID        string
+	Name                string
+	Prefix              string
+	Start               string
+	KeyHash             string
+	Enabled             bool
+	RateLimitEnabled    bool
+	RateLimitMax        *int
+	RateLimitWindowSecs *int
+	RequestCount        int64
+	Remaining           *int64
+	ExpiresAt           string
+	Permissions         json.RawMessage
 }
 
 // NormalizedTodo is a validated application todo record linked by LegacyUserID.

@@ -34,14 +34,14 @@ const (
 	// APIKeyHashLen is the length of unpadded base64url SHA-256 (43 chars).
 	APIKeyHashLen = 43
 
-	maxSaltBytes     = 128
-	scryptHexKeyLen  = ScryptKeyLen * 2
+	maxSaltBytes    = 128
+	scryptHexKeyLen = ScryptKeyLen * 2
 )
 
 var (
-	ErrPasswordTooLong    = statusError{code: http.StatusUnprocessableEntity, msg: "betterauth: password exceeds maximum allowed length"}
-	ErrInvalidScryptHash  = statusError{code: http.StatusUnprocessableEntity, msg: "betterauth: invalid scrypt hash or salt"}
-	ErrScryptOverloaded   = statusError{code: http.StatusServiceUnavailable, msg: "betterauth: password verification capacity exceeded"}
+	ErrPasswordTooLong   = statusError{code: http.StatusUnprocessableEntity, msg: "betterauth: password exceeds maximum allowed length"}
+	ErrInvalidScryptHash = statusError{code: http.StatusUnprocessableEntity, msg: "betterauth: invalid scrypt hash or salt"}
+	ErrScryptOverloaded  = statusError{code: http.StatusServiceUnavailable, msg: "betterauth: password verification capacity exceeded"}
 )
 
 type statusError struct {

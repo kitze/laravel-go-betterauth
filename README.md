@@ -212,19 +212,24 @@ Built for [Laravel for Go (`go.laravel.com`)](https://go.laravel.com).
 ## Installation
 
 ```bash
-go get github.com/kitze/laravel-go-betterauth
+go get github.com/kitze/laravel-go-betterauth@v0.2.0
 ```
 
 ## Key Features
 
-- Byte-exact Node.js-verified Better Auth `scrypt` (`N=16384, r=16, p=1, dkLen=64`, NFKC) verification with lazy bcrypt upgrade.
-- HMAC-SHA256 signed `session_token` cookie codec compatible with `__Secure-<prefix>.session_token` and `<prefix>.session_token`.
-- Better Auth API key hash compatibility and lenient Prisma/Better Auth JSON export importer.
-- Zero-downtime migration path so existing Better Auth users stay signed in after switching to Go.
+- **Byte-exact Better Auth crypto**: Node.js-verified `scrypt` (`N=16384, r=16, p=1, dkLen=64`, NFKC) verification with lazy bcrypt upgrade and SHA-256 base64url API key hashing.
+- **Double-encoding-safe signed session cookies**: HMAC-SHA256 `session_token` codec supporting `__Secure-<prefix>.session_token` and `<prefix>.session_token`, including `NewSessionCookieRaw` for `go.laravel.com/web` `Response.WithCookie` (prevents `%3D -> %253D` double encoding) while `VerifyCookieValue` tolerates both raw and single-encoded forms.
+- **Complete reusable `/api/auth/*` HTTP `Manager` bundle (v0.2.0)**:
+  - Clean `Store` interface with `NewMemoryStore()` and `NewPostgresStore(*sql.DB, ...)` (supporting both singular `DefaultPostgresSchema()` and plural `PluralPostgresSchema()` table layouts).
+  - Full endpoints: `sign-up/email` (`DisableSignUp`, `UserCreateAfter` hook, FK-safe rollback deleting `account`/`verification` before `user` when mailer fails), `sign-in/email`, `sign-in/username`, `sign-out`, `get-session` (7-day sliding refresh), `send-verification-email` (per-email cooldown + rolling hourly quota with atomic rollback on mail error), `verify-email`, `request-password-reset` / `forget-password` (**always absolute `AppURL` links**), `reset-password` (atomic token consumption + all-session invalidation), `change-email`, `verify-change-email`, `change-password`, `update-user`, `is-username-available`, session & account management.
+  - **Social OAuth state & linking**: signed state cookie + store verification, built-in GitHub & Google exchangers (or custom `ExchangeFunc`), and optional `OAuthScopePreserver` callback to prevent narrower logins from downgrading privileged tokens (e.g. `repo` scope).
+  - **API Keys plugin**: `rf_` / `zts_` / custom prefix verification via `x-api-key` or `Authorization: Bearer`, per-key sliding rate limits, and full CRUD endpoints (`/api-key/*`).
+  - **Admin plugin**: `list-users`, `impersonate-user`, `stop-impersonating` (with signed backup admin cookie), `ban-user`, `unban-user`, `set-role`, `revoke-user-sessions`, and `remove-user`.
+- **Lenient Prisma/Better Auth JSON importer**: preserves Polar external customer IDs for zero-lockout migrations.
 
 ## Quick Start
 
-Register the package in your Laravel for Go `bootstrap/app.go`:
+### 1. Cookie & Password Primitives (Laravel Package)
 
 ```go
 package bootstrap
@@ -242,8 +247,34 @@ func Options() laravel.Options {
 	}
 }
 
-// Retrieve inside any handler:
-// ba := betterauth.From(r)
+// Inside a go.laravel.com/web handler:
+// Use NewSessionCookieRaw with web.Response.WithCookie (avoids %3D -> %253D double-encoding):
+//   ba := betterauth.From(r)
+//   return web.Redirect("/dashboard").WithCookie(ba.NewSessionCookieRaw(token, betterauth.CookieOptions{}))
+```
+
+### 2. Mount the Full `/api/auth/*` HTTP Manager (v0.2.0)
+
+```go
+store, err := betterauth.NewPostgresStore(sqlDB, betterauth.WithPostgresSchema(betterauth.PluralPostgresSchema()))
+// Or use betterauth.NewMemoryStore() in tests.
+
+authMgr := betterauth.NewManager(store, betterauth.ManagerConfig{
+	AppURL:                   "https://app.example.com",
+	BrandName:                "MyApp",
+	Secret:                   os.Getenv("BETTER_AUTH_SECRET"),
+	RequireEmailVerification: true,
+	EnableChangeEmail:        true,
+	APIKeyPrefixes:           []string{"rf_", "zts_"},
+	SendMail: func(ctx context.Context, msg betterauth.EmailMessage) error {
+		return mailer.Send(ctx, msg.To, msg.Subject, msg.HTML, msg.Text)
+	},
+})
+
+// Mount in Laravel routes:
+// authMgr.Mount(route)
+// Or mount on any net/http mux:
+// mux.Handle("/api/auth/", authMgr)
 ```
 
 ## Verification

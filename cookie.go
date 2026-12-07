@@ -65,9 +65,9 @@ func SignCookieValue(value, secret string) string {
 }
 
 // VerifyCookieValue decodes and verifies a Better Auth / better-call signed
-// cookie value (either URL-encoded or raw `<token>.<base64Sig>`) using
-// constant-time HMAC-SHA256 comparison. Returns the unsigned token value and true
-// on success.
+// cookie value (either raw `<token>.<base64Sig>` or single percent-encoded
+// `<token>.<base64Sig%3D>`) using constant-time HMAC-SHA256 comparison. Returns
+// the unsigned token value and true on success.
 func VerifyCookieValue(rawCookieValue, secret string) (string, bool) {
 	if rawCookieValue == "" || secret == "" {
 		return "", false
@@ -79,15 +79,26 @@ func VerifyCookieValue(rawCookieValue, secret string) (string, bool) {
 		val = val[1 : len(val)-1]
 	}
 
-	// Mirror JS decodeURIComponent: percent-decode WITHOUT turning '+' into ' '
-	// (base64 signatures legitimately contain '+'). Fall back to raw on malformed %.
-	decoded := val
+	// Try raw `<token>.<base64Sig>` first (e.g. already unescaped by
+	// go.laravel.com/web's Request.Cookie or direct raw cookie callers).
+	if token, ok := verifySignedPair(val, secret); ok {
+		return token, true
+	}
+
+	// Mirror JS decodeURIComponent: single percent-decode WITHOUT turning '+'
+	// into ' ' (base64 signatures legitimately contain '+').
 	if strings.ContainsRune(val, '%') {
-		if u, err := url.PathUnescape(val); err == nil {
-			decoded = u
+		if decoded, err := url.PathUnescape(val); err == nil && decoded != val {
+			if token, ok := verifySignedPair(decoded, secret); ok {
+				return token, true
+			}
 		}
 	}
 
+	return "", false
+}
+
+func verifySignedPair(decoded, secret string) (string, bool) {
 	dot := strings.LastIndexByte(decoded, '.')
 	if dot < 1 {
 		return "", false
@@ -148,9 +159,7 @@ func ExtractSessionToken(r *http.Request, prefix, secret string) (token, cookieN
 	return "", "", false
 }
 
-// NewSessionCookie builds an *http.Cookie signed in Better Auth's exact wire
-// format. When opts.Secure is true, the cookie name uses the `__Secure-` prefix.
-func NewSessionCookie(prefix, token, secret string, opts CookieOptions) *http.Cookie {
+func buildSessionCookie(prefix, value string, opts CookieOptions) *http.Cookie {
 	secureName, plainName := SessionCookieNames(prefix)
 	name := plainName
 	if opts.Secure {
@@ -181,7 +190,7 @@ func NewSessionCookie(prefix, token, secret string, opts CookieOptions) *http.Co
 
 	return &http.Cookie{
 		Name:     name,
-		Value:    SignCookieValue(token, secret),
+		Value:    value,
 		Path:     path,
 		Domain:   opts.Domain,
 		MaxAge:   maxAgeSecs,
@@ -190,6 +199,26 @@ func NewSessionCookie(prefix, token, secret string, opts CookieOptions) *http.Co
 		HttpOnly: httpOnly,
 		SameSite: sameSite,
 	}
+}
+
+// NewSessionCookie builds an *http.Cookie signed in Better Auth's exact wire
+// format (percent-encoded via EncodeURIComponent). Use this with net/http's
+// http.SetCookie, which writes cookie.Value verbatim.
+//
+// IMPORTANT: When attaching a session cookie to a go.laravel.com/web
+// *web.Response via Response.WithCookie, use NewSessionCookieRaw instead —
+// Laravel's HTTP kernel automatically percent-encodes outgoing cookie values
+// via cookie.Escape, which would otherwise double-encode `%3D` into `%253D`.
+func NewSessionCookie(prefix, token, secret string, opts CookieOptions) *http.Cookie {
+	return buildSessionCookie(prefix, SignCookieValue(token, secret), opts)
+}
+
+// NewSessionCookieRaw builds a signed Better Auth *http.Cookie whose Value is
+// the unencoded `<token>.<base64HMAC>` string. Use this with go.laravel.com/web
+// Response.WithCookie, which percent-encodes cookie.Value once when writing the
+// Set-Cookie header so the wire format matches Better Auth (`%3D`, never `%253D`).
+func NewSessionCookieRaw(prefix, token, secret string, opts CookieOptions) *http.Cookie {
+	return buildSessionCookie(prefix, SignCookieValueRaw(token, secret), opts)
 }
 
 // ClearSessionCookie builds an expired *http.Cookie that clears the Better Auth
