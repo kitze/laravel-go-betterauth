@@ -3,6 +3,7 @@ module github.com/kitze/laravel-go-betterauth
 go 1.27
 
 require (
+	github.com/jackc/pgx/v5 v5.12.0
 	go.laravel.com v0.2.0
 	golang.org/x/crypto v0.60.0
 	golang.org/x/text v0.44.0
@@ -17,6 +18,8 @@ require (
 	github.com/go-logr/stdr v1.2.2 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/grpc-ecosystem/grpc-gateway/v2 v2.30.0 // indirect
+	github.com/jackc/pgpassfile v1.0.0 // indirect
+	github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 // indirect
 	github.com/joho/godotenv v1.5.1 // indirect
 	github.com/redis/go-redis/v9 v9.23.0 // indirect
 	github.com/rs/cors v1.11.1 // indirect

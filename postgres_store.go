@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // PostgresSchema configures the PostgreSQL table names used by PostgresStore.
@@ -126,10 +128,33 @@ func isUniqueViolation(err error) bool {
 	if err == nil {
 		return false
 	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return pgErr.Code == "23505"
+	}
+	var sqlStater interface{ SQLState() string }
+	if errors.As(err, &sqlStater) {
+		return sqlStater.SQLState() == "23505"
+	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "23505") ||
 		strings.Contains(msg, "duplicate key") ||
 		strings.Contains(msg, "unique constraint")
+}
+
+func normalizeUsernamePtr(username *string) *string {
+	if username == nil {
+		return nil
+	}
+	norm := strings.ToLower(strings.TrimSpace(*username))
+	if norm == "" {
+		return nil
+	}
+	return &norm
+}
+
+func escapeLikePattern(s string) string {
+	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
 }
 
 func (p *PostgresStore) userSelectCols() string {
@@ -191,7 +216,7 @@ func (p *PostgresStore) CreateUser(ctx context.Context, user *User) error {
 	`, quoteIdent(p.schema.Users))
 	_, err := p.db.ExecContext(ctx, q,
 		user.ID, user.Name, strings.ToLower(strings.TrimSpace(user.Email)), user.EmailVerified,
-		user.Image, user.Username, user.DisplayUsername,
+		user.Image, normalizeUsernamePtr(user.Username), user.DisplayUsername,
 		user.Role, user.Banned, user.BanReason, user.BanExpires,
 		user.CreatedAt, user.UpdatedAt,
 	)
@@ -318,15 +343,15 @@ func (p *PostgresStore) ListUsers(ctx context.Context, params ListUsersParams) (
 	var rows *sql.Rows
 	var err error
 	if search != "" {
-		like := "%" + search + "%"
+		like := "%" + escapeLikePattern(search) + "%"
 		if err := p.db.QueryRowContext(ctx,
-			fmt.Sprintf(`SELECT COUNT(*) FROM %s WHERE "email" ILIKE $1 OR "name" ILIKE $1 OR COALESCE("username", '') ILIKE $1`, tbl),
+			fmt.Sprintf(`SELECT COUNT(*) FROM %s WHERE "email" ILIKE $1 ESCAPE '\' OR "name" ILIKE $1 ESCAPE '\' OR COALESCE("username", '') ILIKE $1 ESCAPE '\'`, tbl),
 			like,
 		).Scan(&total); err != nil {
 			return ListUsersResult{}, err
 		}
 		rows, err = p.db.QueryContext(ctx,
-			fmt.Sprintf(`SELECT %s FROM %s WHERE "email" ILIKE $1 OR "name" ILIKE $1 OR COALESCE("username", '') ILIKE $1 ORDER BY %s %s LIMIT $2 OFFSET $3`, p.userSelectCols(), tbl, orderCol, dir),
+			fmt.Sprintf(`SELECT %s FROM %s WHERE "email" ILIKE $1 ESCAPE '\' OR "name" ILIKE $1 ESCAPE '\' OR COALESCE("username", '') ILIKE $1 ESCAPE '\' ORDER BY %s %s LIMIT $2 OFFSET $3`, p.userSelectCols(), tbl, orderCol, dir),
 			like, limit, offset,
 		)
 	} else {

@@ -7,6 +7,7 @@ import (
 	"database/sql/driver"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -15,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	laravel "go.laravel.com"
 	"go.laravel.com/config"
 	"go.laravel.com/routing"
@@ -989,5 +991,192 @@ func TestPostgresStoreValidationAndSchemaOptions(t *testing.T) {
 	}
 	if len(drv.queries) != 2 || !strings.Contains(drv.queries[0], `"accounts"`) || !strings.Contains(drv.queries[1], `"users"`) {
 		t.Fatalf("unexpected postgres SQL queries: %v", drv.queries)
+	}
+}
+
+type recordedSQLCall struct {
+	query string
+	args  []driver.NamedValue
+}
+
+type stubPGDriver struct {
+	mu      sync.Mutex
+	calls   []recordedSQLCall
+	execErr error
+}
+
+func (d *stubPGDriver) Open(string) (driver.Conn, error) { return &stubPGConn{d: d}, nil }
+
+type stubPGConn struct{ d *stubPGDriver }
+
+func (c *stubPGConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("not implemented") }
+func (c *stubPGConn) Close() error                        { return nil }
+func (c *stubPGConn) Begin() (driver.Tx, error)           { return nil, errors.New("not implemented") }
+
+func (c *stubPGConn) ExecContext(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	c.d.mu.Lock()
+	c.d.calls = append(c.d.calls, recordedSQLCall{query: query, args: append([]driver.NamedValue(nil), args...)})
+	err := c.d.execErr
+	c.d.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return driver.RowsAffected(1), nil
+}
+
+func (c *stubPGConn) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	c.d.mu.Lock()
+	c.d.calls = append(c.d.calls, recordedSQLCall{query: query, args: append([]driver.NamedValue(nil), args...)})
+	c.d.mu.Unlock()
+	if strings.Contains(query, "SELECT COUNT(*)") {
+		return &singleCountRows{count: 0}, nil
+	}
+	return &emptyRows{}, nil
+}
+
+type singleCountRows struct {
+	count int64
+	done  bool
+}
+
+func (r *singleCountRows) Columns() []string { return []string{"count"} }
+func (r *singleCountRows) Close() error      { return nil }
+func (r *singleCountRows) Next(dest []driver.Value) error {
+	if r.done {
+		return io.EOF
+	}
+	r.done = true
+	dest[0] = r.count
+	return nil
+}
+
+type emptyRows struct{}
+
+func (r *emptyRows) Columns() []string           { return []string{"id"} }
+func (r *emptyRows) Close() error                { return nil }
+func (r *emptyRows) Next([]driver.Value) error   { return io.EOF }
+
+func TestStoreUsernameNormalizationILIKEEscapeUniqueViolationAndConstantTimeSession(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	now := time.Date(2026, 12, 10, 8, 0, 0, 0, time.UTC)
+
+	// 1. MemoryStore normalizes Username on CreateUser and uses constant-time session lookup.
+	mem := betterauth.NewMemoryStore()
+	rawUname := "  Alice_Dev  "
+	if err := mem.CreateUser(ctx, &betterauth.User{
+		ID:        "u1",
+		Name:      "Alice",
+		Email:     "  Alice@Example.com ",
+		Username:  &rawUname,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	gotUser, err := mem.GetUserByUsername(ctx, "ALICE_DEV")
+	if err != nil {
+		t.Fatalf("GetUserByUsername: %v", err)
+	}
+	if gotUser.Username == nil || *gotUser.Username != "alice_dev" {
+		t.Fatalf("expected normalized username %q, got %v", "alice_dev", gotUser.Username)
+	}
+	dupUname := "ALICE_DEV"
+	if err := mem.CreateUser(ctx, &betterauth.User{
+		ID:        "u2",
+		Name:      "Alice 2",
+		Email:     "alice2@example.com",
+		Username:  &dupUname,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}); !errors.Is(err, betterauth.ErrConflict) {
+		t.Fatalf("duplicate normalized username = %v, want ErrConflict", err)
+	}
+
+	if err := mem.CreateSession(ctx, &betterauth.Session{
+		ID:        "s1",
+		Token:     "tok_secret_value_1234567890",
+		UserID:    "u1",
+		ExpiresAt: now.Add(time.Hour),
+		CreatedAt: now,
+		UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	if sess, err := mem.GetSessionByToken(ctx, "tok_secret_value_1234567890"); err != nil || sess.ID != "s1" {
+		t.Fatalf("GetSessionByToken valid: sess=%+v err=%v", sess, err)
+	}
+	if _, err := mem.GetSessionByToken(ctx, "tok_secret_value_1234567899"); !errors.Is(err, betterauth.ErrNotFound) {
+		t.Fatalf("GetSessionByToken wrong = %v, want ErrNotFound", err)
+	}
+
+	// 2. PostgresStore normalizes Username, escapes ILIKE wildcards with ESCAPE '\', and checks pgconn.PgError 23505.
+	drv := &stubPGDriver{}
+	sql.Register("betterauth_test_pg_hardening", drv)
+	db, err := sql.Open("betterauth_test_pg_hardening", "")
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	defer db.Close()
+
+	pg, err := betterauth.NewPostgresStore(db)
+	if err != nil {
+		t.Fatalf("NewPostgresStore: %v", err)
+	}
+
+	spacedUname := "  Bob_Admin  "
+	if err := pg.CreateUser(ctx, &betterauth.User{
+		ID:        "u_pg_1",
+		Name:      "Bob",
+		Email:     "Bob@Example.com",
+		Username:  &spacedUname,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("pg.CreateUser: %v", err)
+	}
+	if len(drv.calls) != 1 {
+		t.Fatalf("expected 1 CreateUser SQL call, got %d", len(drv.calls))
+	}
+	if got := drv.calls[0].args[5].Value; got != "bob_admin" {
+		t.Fatalf("PostgresStore.CreateUser username arg = %#v, want %q", got, "bob_admin")
+	}
+
+	// ListUsers escapes %, _, and \ and includes ESCAPE '\' in SQL.
+	if _, err := pg.ListUsers(ctx, betterauth.ListUsersParams{SearchValue: `100%_a\b`}); err != nil {
+		t.Fatalf("pg.ListUsers: %v", err)
+	}
+	if len(drv.calls) != 3 {
+		t.Fatalf("expected 3 SQL calls total, got %d", len(drv.calls))
+	}
+	for _, idx := range []int{1, 2} {
+		call := drv.calls[idx]
+		if !strings.Contains(call.query, `ESCAPE '\'`) {
+			t.Fatalf("ListUsers query[%d] missing ESCAPE '\\': %s", idx, call.query)
+		}
+		if want := `%100\%\_a\\b%`; call.args[0].Value != want {
+			t.Fatalf("ListUsers query[%d] like arg = %q, want %q", idx, call.args[0].Value, want)
+		}
+	}
+
+	// pgconn.PgError code 23505 -> ErrConflict.
+	drv.execErr = &pgconn.PgError{Code: "23505", Message: "duplicate key value"}
+	if err := pg.CreateUser(ctx, &betterauth.User{ID: "u_dup", Email: "dup@example.com", CreatedAt: now, UpdatedAt: now}); !errors.Is(err, betterauth.ErrConflict) {
+		t.Fatalf("PgError 23505 = %v, want ErrConflict", err)
+	}
+
+	// Non-23505 pgconn.PgError must NOT falsely match ErrConflict even if message contains "23505".
+	otherPG := &pgconn.PgError{Code: "22001", Message: "value 23505 too long"}
+	drv.execErr = otherPG
+	err = pg.CreateUser(ctx, &betterauth.User{ID: "u_other", Email: "o@example.com", CreatedAt: now, UpdatedAt: now})
+	if errors.Is(err, betterauth.ErrConflict) || !errors.Is(err, otherPG) {
+		t.Fatalf("non-23505 PgError should not map to ErrConflict, got %v", err)
+	}
+
+	// Fallback generic driver error string still maps to ErrConflict.
+	drv.execErr = errors.New("pq: duplicate key value violates unique constraint")
+	if err := pg.CreateUser(ctx, &betterauth.User{ID: "u_fb", Email: "fb@example.com", CreatedAt: now, UpdatedAt: now}); !errors.Is(err, betterauth.ErrConflict) {
+		t.Fatalf("fallback unique constraint error = %v, want ErrConflict", err)
 	}
 }

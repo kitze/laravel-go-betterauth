@@ -2,6 +2,7 @@ package betterauth
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"slices"
@@ -307,16 +308,18 @@ func (m *MemoryStore) CreateUser(_ context.Context, user *User) error {
 	defer m.mu.Unlock()
 
 	normEmail := strings.ToLower(strings.TrimSpace(user.Email))
+	normUsername := normalizeUsernamePtr(user.Username)
 	for _, existing := range m.users {
 		if strings.EqualFold(existing.Email, normEmail) {
 			return ErrConflict
 		}
-		if user.Username != nil && *user.Username != "" && existing.Username != nil && strings.EqualFold(*existing.Username, *user.Username) {
+		if normUsername != nil && existing.Username != nil && strings.EqualFold(*existing.Username, *normUsername) {
 			return ErrConflict
 		}
 	}
 	cp := cloneUser(user)
 	cp.Email = normEmail
+	cp.Username = normUsername
 	m.users[cp.ID] = cp
 	return nil
 }
@@ -628,13 +631,21 @@ func (m *MemoryStore) CreateSession(_ context.Context, session *Session) error {
 	return nil
 }
 
+func constantTimeStringEqual(a, b string) bool {
+	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+}
+
 func (m *MemoryStore) GetSessionByToken(_ context.Context, token string) (*Session, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	var matched *Session
 	for _, s := range m.sessions {
-		if s.Token == token {
-			return cloneSession(s), nil
+		if constantTimeStringEqual(s.Token, token) {
+			matched = cloneSession(s)
 		}
+	}
+	if matched != nil {
+		return matched, nil
 	}
 	return nil, ErrNotFound
 }
@@ -676,7 +687,7 @@ func (m *MemoryStore) DeleteSessionByToken(_ context.Context, token string) erro
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for id, s := range m.sessions {
-		if s.Token == token {
+		if constantTimeStringEqual(s.Token, token) {
 			delete(m.sessions, id)
 		}
 	}
@@ -705,7 +716,7 @@ func (m *MemoryStore) DeleteOtherUserSessions(_ context.Context, userID, keepTok
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for id, s := range m.sessions {
-		if s.UserID == userID && s.Token != keepToken {
+		if s.UserID == userID && !constantTimeStringEqual(s.Token, keepToken) {
 			delete(m.sessions, id)
 		}
 	}
@@ -778,10 +789,14 @@ func (m *MemoryStore) CreateAPIKey(_ context.Context, key *APIKey) error {
 func (m *MemoryStore) GetAPIKeyByHash(_ context.Context, keyHash string) (*APIKey, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	var matched *APIKey
 	for _, k := range m.apiKeys {
-		if k.KeyHash == keyHash {
-			return cloneAPIKey(k), nil
+		if constantTimeStringEqual(k.KeyHash, keyHash) {
+			matched = cloneAPIKey(k)
 		}
+	}
+	if matched != nil {
+		return matched, nil
 	}
 	return nil, ErrNotFound
 }
