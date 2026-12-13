@@ -158,7 +158,7 @@ func escapeLikePattern(s string) string {
 }
 
 func (p *PostgresStore) userSelectCols() string {
-	return `"id", COALESCE("name", ''), "email", COALESCE("emailVerified", false), "image", "username", "displayUsername", COALESCE("role", 'user'), COALESCE("banned", false), "banReason", "banExpires", "createdAt", "updatedAt"`
+	return `"id", COALESCE("name", ''), "email", COALESCE("emailVerified", false), "image", "username", "displayUsername", COALESCE("role", 'user'), COALESCE("banned", false), "banReason", "banExpires", "createdAt", "updatedAt", COALESCE("timezone", ''), "preferences"`
 }
 
 type rowScanner interface {
@@ -169,17 +169,21 @@ func scanPGUser(row rowScanner) (*User, error) {
 	var u User
 	var img, uname, dispUname, banReason sql.NullString
 	var banExp, updatedAt sql.NullTime
+	var preferences []byte
 	err := row.Scan(
 		&u.ID, &u.Name, &u.Email, &u.EmailVerified,
 		&img, &uname, &dispUname,
 		&u.Role, &u.Banned, &banReason, &banExp,
-		&u.CreatedAt, &updatedAt,
+		&u.CreatedAt, &updatedAt, &u.Timezone, &preferences,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
 		return nil, err
+	}
+	if len(preferences) > 0 {
+		u.Preferences = preferences
 	}
 	if img.Valid {
 		s := img.String
@@ -210,15 +214,19 @@ func scanPGUser(row rowScanner) (*User, error) {
 }
 
 func (p *PostgresStore) CreateUser(ctx context.Context, user *User) error {
+	var preferences any
+	if len(user.Preferences) > 0 {
+		preferences = []byte(user.Preferences)
+	}
 	q := fmt.Sprintf(`
-		INSERT INTO %s ("id", "name", "email", "emailVerified", "image", "username", "displayUsername", "role", "banned", "banReason", "banExpires", "createdAt", "updatedAt")
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+		INSERT INTO %s ("id", "name", "email", "emailVerified", "image", "username", "displayUsername", "role", "banned", "banReason", "banExpires", "createdAt", "updatedAt", "timezone", "preferences")
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
 	`, quoteIdent(p.schema.Users))
 	_, err := p.db.ExecContext(ctx, q,
 		user.ID, user.Name, strings.ToLower(strings.TrimSpace(user.Email)), user.EmailVerified,
 		user.Image, normalizeUsernamePtr(user.Username), user.DisplayUsername,
 		user.Role, user.Banned, user.BanReason, user.BanExpires,
-		user.CreatedAt, user.UpdatedAt,
+		user.CreatedAt, user.UpdatedAt, user.Timezone, preferences,
 	)
 	if isUniqueViolation(err) {
 		return ErrConflict
@@ -269,6 +277,9 @@ func (p *PostgresStore) UpdateUser(ctx context.Context, id string, patch UpdateU
 	if patch.DisplayUsername != nil {
 		addSet("displayUsername", *patch.DisplayUsername)
 	}
+	if patch.Timezone != nil {
+		addSet("timezone", strings.TrimSpace(*patch.Timezone))
+	}
 	if patch.Role != nil {
 		addSet("role", *patch.Role)
 	}
@@ -284,6 +295,9 @@ func (p *PostgresStore) UpdateUser(ctx context.Context, id string, patch UpdateU
 		sets = append(sets, `"banExpires" = NULL`)
 	} else if patch.BanExpires != nil {
 		addSet("banExpires", *patch.BanExpires)
+	}
+	if len(patch.Preferences) > 0 {
+		addSet("preferences", []byte(patch.Preferences))
 	}
 	updatedAt := patch.UpdatedAt
 	if updatedAt.IsZero() {

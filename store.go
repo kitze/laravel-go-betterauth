@@ -307,6 +307,9 @@ func (m *MemoryStore) CreateUser(_ context.Context, user *User) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if _, exists := m.users[user.ID]; exists {
+		return ErrConflict
+	}
 	normEmail := strings.ToLower(strings.TrimSpace(user.Email))
 	normUsername := normalizeUsernamePtr(user.Username)
 	for _, existing := range m.users {
@@ -365,23 +368,30 @@ func (m *MemoryStore) UpdateUser(_ context.Context, id string, patch UpdateUserI
 	if !ok {
 		return nil, ErrNotFound
 	}
+	var normEmail, normUsername string
 	if patch.Email != nil {
-		norm := strings.ToLower(strings.TrimSpace(*patch.Email))
+		normEmail = strings.ToLower(strings.TrimSpace(*patch.Email))
 		for otherID, other := range m.users {
-			if otherID != id && strings.EqualFold(other.Email, norm) {
+			if otherID != id && strings.EqualFold(other.Email, normEmail) {
 				return nil, ErrConflict
 			}
 		}
-		u.Email = norm
 	}
-	if patch.Username != nil && strings.TrimSpace(*patch.Username) != "" {
-		norm := strings.ToLower(strings.TrimSpace(*patch.Username))
+	if patch.Username != nil {
+		normUsername = strings.ToLower(strings.TrimSpace(*patch.Username))
+	}
+	if normUsername != "" {
 		for otherID, other := range m.users {
-			if otherID != id && other.Username != nil && strings.EqualFold(*other.Username, norm) {
+			if otherID != id && other.Username != nil && strings.EqualFold(*other.Username, normUsername) {
 				return nil, ErrConflict
 			}
 		}
-		u.Username = &norm
+	}
+	if patch.Email != nil {
+		u.Email = normEmail
+	}
+	if normUsername != "" {
+		u.Username = &normUsername
 	}
 	if patch.Name != nil {
 		u.Name = *patch.Name
@@ -500,6 +510,9 @@ func (m *MemoryStore) ListUsers(_ context.Context, params ListUsersParams) (List
 func (m *MemoryStore) CreateAccount(_ context.Context, account *Account) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if _, exists := m.accounts[account.ID]; exists {
+		return ErrConflict
+	}
 	m.accounts[account.ID] = cloneAccount(account)
 	return nil
 }
@@ -627,6 +640,16 @@ func (m *MemoryStore) DeleteUserAccounts(_ context.Context, userID string) error
 func (m *MemoryStore) CreateSession(_ context.Context, session *Session) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if _, exists := m.sessions[session.ID]; exists {
+		return ErrConflict
+	}
+	if session.Token != "" {
+		for _, existing := range m.sessions {
+			if constantTimeStringEqual(existing.Token, session.Token) {
+				return ErrConflict
+			}
+		}
+	}
 	m.sessions[session.ID] = cloneSession(session)
 	return nil
 }
@@ -726,6 +749,9 @@ func (m *MemoryStore) DeleteOtherUserSessions(_ context.Context, userID, keepTok
 func (m *MemoryStore) CreateVerification(_ context.Context, v *Verification) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if _, exists := m.verifications[v.ID]; exists {
+		return ErrConflict
+	}
 	cp := *v
 	m.verifications[v.ID] = &cp
 	return nil
@@ -780,6 +806,16 @@ func (m *MemoryStore) DeleteVerificationsByIdentifier(_ context.Context, identif
 func (m *MemoryStore) CreateAPIKey(_ context.Context, key *APIKey) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if _, exists := m.apiKeys[key.ID]; exists {
+		return ErrConflict
+	}
+	if key.KeyHash != "" {
+		for _, existing := range m.apiKeys {
+			if constantTimeStringEqual(existing.KeyHash, key.KeyHash) {
+				return ErrConflict
+			}
+		}
+	}
 	cp := cloneAPIKey(key)
 	cp.RawKey = "" // never retain plaintext in store
 	m.apiKeys[cp.ID] = cp
