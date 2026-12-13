@@ -3,6 +3,7 @@ package betterauth
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"slices"
@@ -12,6 +13,11 @@ import (
 	"unicode"
 	"unicode/utf8"
 )
+
+// ErrInvalidImportRecord signals that a source record failed validation and may
+// be skipped when ImportConfig.SkipInvalid is true. Infrastructure errors (DB
+// connectivity, timeouts, context cancellation) must never wrap this sentinel.
+var ErrInvalidImportRecord = errors.New("betterauth: invalid import record")
 
 const (
 	maxIDBytes         = 128
@@ -86,13 +92,33 @@ func (ts *LenientTimestamp) UnmarshalJSON(data []byte) error {
 	}
 	var s string
 	if err := json.Unmarshal(data, &s); err == nil {
-		*ts = LenientTimestamp(strings.TrimSpace(s))
-		return nil
+		s = strings.TrimSpace(s)
+		if s == "" {
+			*ts = ""
+			return nil
+		}
+		for _, layout := range []string{
+			time.RFC3339Nano,
+			time.RFC3339,
+			"2006-01-02T15:04:05.999999999",
+			"2006-01-02 15:04:05.999999999",
+			"2006-01-02 15:04:05",
+			"2006-01-02",
+		} {
+			if parsed, perr := time.Parse(layout, s); perr == nil {
+				*ts = LenientTimestamp(parsed.UTC().Format(time.RFC3339Nano))
+				return nil
+			}
+		}
+		return fmt.Errorf("betterauth: invalid timestamp string %q", s)
 	}
 	var n int64
 	if err := json.Unmarshal(data, &n); err == nil {
 		var t time.Time
-		if n >= 1_000_000_000_000 || n <= -1_000_000_000_000 {
+		// Threshold 10_000_000_000 covers Unix milliseconds from 1970-04-26 onwards
+		// (including historical pre-2001 ms timestamps like 946684800000) while
+		// preserving Unix seconds up to year 2286.
+		if n >= 10_000_000_000 || n <= -10_000_000_000 {
 			t = time.UnixMilli(n).UTC()
 		} else {
 			t = time.Unix(n, 0).UTC()
@@ -146,9 +172,14 @@ func (u *ExportUserRecord) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
+	*u = ExportUserRecord{}
 	u.ID = firstNonEmpty(raw.ID, raw.LegacyID, raw.LegacyIDSnake)
 	u.Email = raw.Email
-	u.EmailVerified = raw.EmailVerified.Value || raw.EmailVerSnake.Value
+	if raw.EmailVerified.Set {
+		u.EmailVerified = raw.EmailVerified.Value
+	} else {
+		u.EmailVerified = raw.EmailVerSnake.Value
+	}
 	u.Name = raw.Name
 	u.Image = firstNonEmpty(raw.Image, raw.AvatarURL, raw.AvatarURLSnake)
 	u.Role = raw.Role
@@ -198,6 +229,7 @@ func (a *ExportAccountRecord) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
+	*a = ExportAccountRecord{}
 	a.ID = raw.ID
 	a.UserID = firstNonEmpty(raw.UserID, raw.UserIDSnake)
 	a.AccountID = firstNonEmpty(raw.AccountID, raw.AccountIDSnake)
@@ -257,6 +289,7 @@ func (k *ExportAPIKeyRecord) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
+	*k = ExportAPIKeyRecord{}
 	k.ID = raw.ID
 	k.UserID = firstNonEmpty(raw.UserID, raw.UserIDSnake)
 	k.Name = raw.Name
@@ -323,11 +356,16 @@ func (t *ExportTodoRecord) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
+	*t = ExportTodoRecord{}
 	t.ID = raw.ID
 	t.UserID = firstNonEmpty(raw.UserID, raw.UserIDSnake)
 	t.Title = raw.Title
 	t.Description = raw.Description
-	t.Completed = raw.Completed.Value || raw.Done.Value
+	if raw.Completed.Set {
+		t.Completed = raw.Completed.Value
+	} else {
+		t.Completed = raw.Done.Value
+	}
 	t.Priority = raw.Priority
 	t.DueDate = firstNonEmpty(string(raw.DueDate), string(raw.DueDateSnake))
 	t.CreatedAt = firstNonEmpty(string(raw.CreatedAt), string(raw.CreatedAtSnake))
@@ -368,6 +406,7 @@ func (s *ExportUserSecretRecord) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
+	*s = ExportUserSecretRecord{}
 	s.ID = raw.ID
 	s.UserID = firstNonEmpty(raw.UserID, raw.UserIDSnake)
 	s.Provider = raw.Provider
@@ -401,12 +440,59 @@ func (b *ExportBundle) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
+	*b = ExportBundle{}
 	b.Users = raw.Users
 	b.Accounts = raw.Accounts
-	b.APIKeys = append(raw.APIKeys, raw.APIKeysSnake...)
+	b.APIKeys = mergeExportAPIKeys(raw.APIKeys, raw.APIKeysSnake)
 	b.Todos = raw.Todos
-	b.UserSecrets = append(raw.UserSecrets, raw.UserSecretsSnake...)
+	b.UserSecrets = mergeExportUserSecrets(raw.UserSecrets, raw.UserSecretsSnake)
 	return nil
+}
+
+func mergeExportAPIKeys(primary, alias []ExportAPIKeyRecord) []ExportAPIKeyRecord {
+	if len(primary) == 0 {
+		return alias
+	}
+	if len(alias) == 0 {
+		return primary
+	}
+	seen := make(map[string]struct{}, len(primary))
+	out := make([]ExportAPIKeyRecord, 0, len(primary)+len(alias))
+	for _, r := range primary {
+		out = append(out, r)
+		seen[r.ID+"\x00"+r.UserID+"\x00"+r.Key] = struct{}{}
+	}
+	for _, r := range alias {
+		k := r.ID + "\x00" + r.UserID + "\x00" + r.Key
+		if _, dup := seen[k]; !dup {
+			seen[k] = struct{}{}
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func mergeExportUserSecrets(primary, alias []ExportUserSecretRecord) []ExportUserSecretRecord {
+	if len(primary) == 0 {
+		return alias
+	}
+	if len(alias) == 0 {
+		return primary
+	}
+	seen := make(map[string]struct{}, len(primary))
+	out := make([]ExportUserSecretRecord, 0, len(primary)+len(alias))
+	for _, r := range primary {
+		out = append(out, r)
+		seen[r.ID+"\x00"+r.UserID+"\x00"+r.Provider+"\x00"+r.EncryptedValue] = struct{}{}
+	}
+	for _, r := range alias {
+		k := r.ID + "\x00" + r.UserID + "\x00" + r.Provider + "\x00" + r.EncryptedValue
+		if _, dup := seen[k]; !dup {
+			seen[k] = struct{}{}
+			out = append(out, r)
+		}
+	}
+	return out
 }
 
 // ParseExportBundle parses a Better Auth + Prisma JSON export payload.
@@ -686,14 +772,26 @@ func NormalizeBundle(cfg ImportConfig, bundle *ExportBundle) (*NormalizedBundle,
 			report.addWarning("Skipped duplicate email for legacy user '" + sanitizeWarningRef(legacyID) + "'")
 			continue
 		}
+		rawPolarExt := strings.TrimSpace(rec.PolarExternalID)
+		var polarExtID string
+		if rawPolarExt == "" {
+			polarExtID = legacyID
+		} else if !isValidID(rawPolarExt) {
+			report.UsersInvalid++
+			report.addWarning("Skipped user with invalid polar_external_id '" + sanitizeWarningRef(legacyID) + "'")
+			continue
+		} else {
+			polarExtID = rawPolarExt
+		}
+		rawPolarCust := strings.TrimSpace(rec.PolarCustomerID)
+		if rawPolarCust != "" && !isValidID(rawPolarCust) {
+			report.UsersInvalid++
+			report.addWarning("Skipped user with invalid polar_customer_id '" + sanitizeWarningRef(legacyID) + "'")
+			continue
+		}
+		polarCustID := rawPolarCust
 		seenUsers[legacyID] = struct{}{}
 		seenEmails[email] = struct{}{}
-
-		polarExtID := sanitizeOptionalText(rec.PolarExternalID, maxIDBytes)
-		if polarExtID == "" {
-			polarExtID = legacyID
-		}
-		polarCustID := sanitizeOptionalText(rec.PolarCustomerID, maxIDBytes)
 		out.Users = append(out.Users, NormalizedUser{
 			LegacyID:        legacyID,
 			PolarExternalID: polarExtID,
@@ -860,21 +958,56 @@ type ImportSink interface {
 func ImportBundle(ctx context.Context, cfg ImportConfig, bundle *ExportBundle, sink ImportSink) (*ImportReport, error) {
 	normalized, report := NormalizeBundle(cfg, bundle)
 
+	if !cfg.SkipInvalid && (report.UsersInvalid > 0 ||
+		report.InvalidCredentialHashes > 0 ||
+		report.SocialAccountsSkipped > 0 ||
+		report.APIKeysSkipped > 0 ||
+		report.TodosSkipped > 0 ||
+		report.UserSecretsSkipped > 0) {
+		return report, fmt.Errorf("%w: source bundle contains invalid records", ErrInvalidImportRecord)
+	}
+
 	if !cfg.DryRun && sink == nil {
 		return report, fmt.Errorf("betterauth: import sink is required when DryRun is false")
 	}
 
 	if cfg.DryRun {
+		accepted := make(map[string]struct{}, len(normalized.Users))
 		report.UsersImported = len(normalized.Users)
 		for _, u := range normalized.Users {
+			accepted[u.LegacyID] = struct{}{}
 			if u.ScryptHash != "" {
 				report.LegacyHashesStored++
 			}
 		}
-		report.SocialAccountsImported = len(normalized.SocialAccounts)
-		report.APIKeysImported = len(normalized.APIKeys)
-		report.TodosImported = len(normalized.Todos)
-		report.UserSecretsImported = len(normalized.UserSecrets)
+		for _, sa := range normalized.SocialAccounts {
+			if _, ok := accepted[sa.LegacyUserID]; ok {
+				report.SocialAccountsImported++
+			} else {
+				report.SocialAccountsSkipped++
+			}
+		}
+		for _, key := range normalized.APIKeys {
+			if _, ok := accepted[key.LegacyUserID]; ok {
+				report.APIKeysImported++
+			} else {
+				report.APIKeysSkipped++
+			}
+		}
+		for _, td := range normalized.Todos {
+			if _, ok := accepted[td.LegacyUserID]; ok {
+				report.TodosImported++
+			} else {
+				report.TodosSkipped++
+			}
+		}
+		for _, sec := range normalized.UserSecrets {
+			if _, ok := accepted[sec.LegacyUserID]; ok {
+				report.UserSecretsImported++
+			} else {
+				report.UserSecretsSkipped++
+			}
+		}
 		return report, nil
 	}
 
@@ -882,12 +1015,12 @@ func ImportBundle(ctx context.Context, cfg ImportConfig, bundle *ExportBundle, s
 	for _, u := range normalized.Users {
 		targetID, created, err := sink.UpsertUser(ctx, u)
 		if err != nil {
-			if cfg.SkipInvalid {
+			if cfg.SkipInvalid && errors.Is(err, ErrInvalidImportRecord) {
 				report.UsersInvalid++
 				report.addWarning("Failed to import user '" + sanitizeWarningRef(u.LegacyID) + "'")
 				continue
 			}
-			return report, err
+			return report, fmt.Errorf("betterauth: upsert user: %w", err)
 		}
 		legacyToTarget[u.LegacyID] = targetID
 		if created {
@@ -1048,12 +1181,20 @@ func firstNonEmpty(vals ...string) string {
 	return ""
 }
 
-// FormatCount is a tiny helper for readable import report summaries.
+// Summary returns a readable summary of imported, invalid, skipped, and warning counts.
 func (r *ImportReport) Summary() string {
-	return "users=" + strconv.Itoa(r.UsersImported) +
+	skipped := r.UsersSkippedExisting + r.LegacyHashesSkipped + r.SocialAccountsSkipped + r.APIKeysSkipped + r.TodosSkipped + r.UserSecretsSkipped
+	base := "users=" + strconv.Itoa(r.UsersImported) +
 		" hashes=" + strconv.Itoa(r.LegacyHashesStored) +
 		" social=" + strconv.Itoa(r.SocialAccountsImported) +
 		" apiKeys=" + strconv.Itoa(r.APIKeysImported) +
 		" todos=" + strconv.Itoa(r.TodosImported) +
-		" secrets=" + strconv.Itoa(r.UserSecretsImported)
+		" secrets=" + strconv.Itoa(r.UserSecretsImported) +
+		" invalid=" + strconv.Itoa(r.UsersInvalid+r.InvalidCredentialHashes) +
+		" skipped=" + strconv.Itoa(skipped) +
+		" warnings=" + strconv.Itoa(len(r.Warnings))
+	if r.DryRun {
+		return "dryRun=true " + base
+	}
+	return base
 }

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -237,8 +238,9 @@ type Manager struct {
 	Store Store
 	Cfg   ManagerConfig
 
-	resendMu    sync.Mutex
-	resendTimes map[string][]time.Time
+	resendMu        sync.Mutex
+	resendTimes     map[string][]time.Time
+	resendNextPrune time.Time
 }
 
 // NewManager creates a configured Better Auth HTTP Manager.
@@ -552,18 +554,40 @@ func appendQueryParam(rawURL, key, value string) string {
 	return u.String()
 }
 
-func (m *Manager) hashPassword(plain string) (string, error) {
+func (m *Manager) validateNewPassword(password string) *AuthError {
+	if len(password) < 8 {
+		return &AuthError{
+			Status:  http.StatusBadRequest,
+			Code:    "PASSWORD_TOO_SHORT",
+			Message: "Password must be at least 8 bytes",
+		}
+	}
+	maxLen := 128
+	if m.Cfg.UseBcryptForNewPasswords {
+		maxLen = MaxBcryptPasswordBytes
+	}
+	if len(password) > maxLen {
+		return &AuthError{
+			Status:  http.StatusBadRequest,
+			Code:    "PASSWORD_TOO_LONG",
+			Message: fmt.Sprintf("Password must be at most %d bytes", maxLen),
+		}
+	}
+	return nil
+}
+
+func (m *Manager) hashPassword(ctx context.Context, plain string) (string, error) {
 	if m.Cfg.UseBcryptForNewPasswords {
 		return HashBcrypt(plain, m.Cfg.BcryptCost)
 	}
-	return HashScryptRandom(plain)
+	return HashScryptRandomContext(ctx, plain)
 }
 
 func (m *Manager) verifyAndMaybeUpgradePassword(ctx context.Context, acc *Account, plain string) (bool, error) {
 	if acc == nil || acc.Password == nil || *acc.Password == "" {
 		return false, nil
 	}
-	match, err := VerifyPassword(ctx, plain, *acc.Password, m.Cfg.BcryptCost)
+	match, err := verifyPasswordWithOptions(ctx, plain, *acc.Password, m.Cfg.BcryptCost, getDefaultScryptSem(), m.Cfg.UseBcryptForNewPasswords)
 	if err != nil {
 		return false, err
 	}
@@ -609,17 +633,19 @@ func ComputeResendQuotaStatus(timestamps []time.Time, now time.Time, cooldown ti
 			earliest = ts
 		}
 	}
+	var blockedUntil time.Time
 	if len(recent) >= maxPerHour {
-		at := earliest.Add(time.Hour).UTC().Format(time.RFC3339)
-		status.CanResend = false
-		status.CanResendAt = &at
-		return status
+		if quotaAt := earliest.Add(time.Hour); quotaAt.After(now) {
+			blockedUntil = quotaAt
+		}
 	}
-	if cooldownUntil := latest.Add(cooldown); cooldownUntil.After(now) {
-		at := cooldownUntil.UTC().Format(time.RFC3339)
+	if cooldownUntil := latest.Add(cooldown); cooldownUntil.After(now) && cooldownUntil.After(blockedUntil) {
+		blockedUntil = cooldownUntil
+	}
+	if !blockedUntil.IsZero() {
+		at := blockedUntil.UTC().Format(time.RFC3339)
 		status.CanResend = false
 		status.CanResendAt = &at
-		return status
 	}
 	return status
 }
@@ -650,7 +676,7 @@ func (m *Manager) reserveVerificationResend(email string) (status ResendQuotaSta
 			msg = fmt.Sprintf("You can only request up to %d verification emails per hour. Please try again later.", curr.MaxPerHour)
 		} else if curr.CanResendAt != nil {
 			if at, parseErr := time.Parse(time.RFC3339, *curr.CanResendAt); parseErr == nil {
-				secs := max(int(at.Sub(now).Seconds()), 1)
+				secs := max(int(math.Ceil(at.Sub(now).Seconds())), 1)
 				msg = fmt.Sprintf("Please wait %d seconds before requesting another verification email.", secs)
 			}
 		}
@@ -662,6 +688,21 @@ func (m *Manager) reserveVerificationResend(email string) (status ResendQuotaSta
 	}
 
 	cutoff := now.Add(-time.Hour)
+	if len(m.resendTimes) > 256 && !now.Before(m.resendNextPrune) {
+		for k, times := range m.resendTimes {
+			hasActive := false
+			for _, ts := range times {
+				if ts.After(cutoff) {
+					hasActive = true
+					break
+				}
+			}
+			if !hasActive {
+				delete(m.resendTimes, k)
+			}
+		}
+		m.resendNextPrune = now.Add(5 * time.Minute)
+	}
 	kept := make([]time.Time, 0, len(existing)+1)
 	for _, ts := range existing {
 		if ts.After(cutoff) {
@@ -912,17 +953,28 @@ func (m *Manager) ResolveRequest(ctx context.Context, r *http.Request) (*Session
 // RollbackCreatedUser removes a newly created user in FK-safe child-before-parent
 // order (accounts -> verifications -> sessions -> user).
 func (m *Manager) RollbackCreatedUser(ctx context.Context, userID, email string, verificationIDs ...string) {
-	_ = m.Store.DeleteUserAccounts(ctx, userID)
+	_ = m.deleteUserRecords(ctx, userID, email, verificationIDs...)
+}
+
+func (m *Manager) deleteUserRecords(ctx context.Context, userID, email string, verificationIDs ...string) error {
+	var errs []error
+	recordErr := func(op string, err error) {
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			errs = append(errs, fmt.Errorf("betterauth: %s: %w", op, err))
+		}
+	}
+	recordErr("delete user accounts", m.Store.DeleteUserAccounts(ctx, userID))
 	for _, vid := range verificationIDs {
 		if vid != "" {
-			_ = m.Store.DeleteVerificationByID(ctx, vid)
+			recordErr("delete verification", m.Store.DeleteVerificationByID(ctx, vid))
 		}
 	}
 	if email != "" {
-		_ = m.Store.DeleteVerificationsByIdentifier(ctx, strings.ToLower(strings.TrimSpace(email)))
+		recordErr("delete verifications by email", m.Store.DeleteVerificationsByIdentifier(ctx, strings.ToLower(strings.TrimSpace(email))))
 	}
-	_ = m.Store.DeleteUserSessions(ctx, userID)
-	_ = m.Store.DeleteUser(ctx, userID)
+	recordErr("delete user sessions", m.Store.DeleteUserSessions(ctx, userID))
+	recordErr("delete user", m.Store.DeleteUser(ctx, userID))
+	return errors.Join(errs...)
 }
 
 // IssueAndSendVerificationEmail creates a single-use verification token, enforces
@@ -996,6 +1048,9 @@ func (m *Manager) IssueAndSendPasswordResetEmail(ctx context.Context, user *User
 	if m.Cfg.SendMail == nil {
 		return ErrEmailNotConfigured
 	}
+	if user == nil {
+		return &AuthError{Status: http.StatusNotFound, Code: "USER_NOT_FOUND", Message: "User not found"}
+	}
 	now := m.now()
 	token := randomHex(32)
 	verID := newID("ver")
@@ -1036,6 +1091,9 @@ func (m *Manager) IssueAndSendPasswordResetEmail(ctx context.Context, user *User
 func (m *Manager) IssueAndSendChangeEmailConfirmation(ctx context.Context, user *User, newEmail, callbackURL string) error {
 	if m.Cfg.SendMail == nil {
 		return ErrEmailNotConfigured
+	}
+	if user == nil {
+		return &AuthError{Status: http.StatusNotFound, Code: "USER_NOT_FOUND", Message: "User not found"}
 	}
 	now := m.now()
 	token := randomHex(32)

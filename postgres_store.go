@@ -365,7 +365,7 @@ func (p *PostgresStore) ListUsers(ctx context.Context, params ListUsersParams) (
 			return ListUsersResult{}, err
 		}
 		rows, err = p.db.QueryContext(ctx,
-			fmt.Sprintf(`SELECT %s FROM %s WHERE "email" ILIKE $1 ESCAPE '\' OR "name" ILIKE $1 ESCAPE '\' OR COALESCE("username", '') ILIKE $1 ESCAPE '\' ORDER BY %s %s LIMIT $2 OFFSET $3`, p.userSelectCols(), tbl, orderCol, dir),
+			fmt.Sprintf(`SELECT %s FROM %s WHERE "email" ILIKE $1 ESCAPE '\' OR "name" ILIKE $1 ESCAPE '\' OR COALESCE("username", '') ILIKE $1 ESCAPE '\' ORDER BY %s %s, "id" ASC LIMIT $2 OFFSET $3`, p.userSelectCols(), tbl, orderCol, dir),
 			like, limit, offset,
 		)
 	} else {
@@ -373,7 +373,7 @@ func (p *PostgresStore) ListUsers(ctx context.Context, params ListUsersParams) (
 			return ListUsersResult{}, err
 		}
 		rows, err = p.db.QueryContext(ctx,
-			fmt.Sprintf(`SELECT %s FROM %s ORDER BY %s %s LIMIT $1 OFFSET $2`, p.userSelectCols(), tbl, orderCol, dir),
+			fmt.Sprintf(`SELECT %s FROM %s ORDER BY %s %s, "id" ASC LIMIT $1 OFFSET $2`, p.userSelectCols(), tbl, orderCol, dir),
 			limit, offset,
 		)
 	}

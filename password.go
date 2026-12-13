@@ -138,6 +138,16 @@ func deriveBetterAuthScrypt(plain, salt string) ([]byte, error) {
 // HashScrypt produces a Better Auth-compatible `<salt>:<128-hex-chars>` scrypt
 // hash using exact Better Auth parameters (N=16384, r=16, p=1, dkLen=64, NFKC).
 func HashScrypt(plain, salt string) (string, error) {
+	return HashScryptContext(context.Background(), plain, salt)
+}
+
+// HashScryptContext is like HashScrypt but respects ctx cancellation while
+// waiting for a concurrency semaphore slot.
+func HashScryptContext(ctx context.Context, plain, salt string) (string, error) {
+	return hashScryptWithSem(ctx, plain, salt, getDefaultScryptSem())
+}
+
+func hashScryptWithSem(ctx context.Context, plain, salt string, sem chan struct{}) (string, error) {
 	if len(plain) > MaxLegacyPasswordBytes {
 		return "", ErrPasswordTooLong
 	}
@@ -150,9 +160,19 @@ func HashScrypt(plain, salt string) (string, error) {
 			return "", ErrInvalidScryptHash
 		}
 	}
-	sem := getDefaultScryptSem()
-	sem <- struct{}{}
-	defer func() { <-sem }()
+	if sem == nil {
+		sem = getDefaultScryptSem()
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	select {
+	case sem <- struct{}{}:
+		defer func() { <-sem }()
+	case <-ctx.Done():
+		return "", fmt.Errorf("%w: %v", ErrScryptOverloaded, ctx.Err())
+	}
 
 	dk, err := deriveBetterAuthScrypt(plain, salt)
 	if err != nil {
@@ -164,11 +184,17 @@ func HashScrypt(plain, salt string) (string, error) {
 // HashScryptRandom generates a 16-byte CSPRNG hex salt (32 hex chars, matching
 // Better Auth's randomBytes(16).toString("hex")) and hashes plain with scrypt.
 func HashScryptRandom(plain string) (string, error) {
+	return HashScryptRandomContext(context.Background(), plain)
+}
+
+// HashScryptRandomContext is like HashScryptRandom but respects ctx cancellation
+// while waiting for a concurrency semaphore slot.
+func HashScryptRandomContext(ctx context.Context, plain string) (string, error) {
 	var raw [16]byte
 	if _, err := rand.Read(raw[:]); err != nil {
 		return "", fmt.Errorf("betterauth: generate salt: %w", err)
 	}
-	return HashScrypt(plain, hex.EncodeToString(raw[:]))
+	return HashScryptContext(ctx, plain, hex.EncodeToString(raw[:]))
 }
 
 // VerifyScrypt verifies plain against a Better Auth `<salt>:<128-hex-chars>`
@@ -248,6 +274,10 @@ func VerifyPassword(ctx context.Context, plain, storedHash string, targetBcryptC
 }
 
 func verifyPasswordWithSem(ctx context.Context, plain, storedHash string, targetBcryptCost int, sem chan struct{}) (PasswordMatch, error) {
+	return verifyPasswordWithOptions(ctx, plain, storedHash, targetBcryptCost, sem, true)
+}
+
+func verifyPasswordWithOptions(ctx context.Context, plain, storedHash string, targetBcryptCost int, sem chan struct{}, generateUpgrade bool) (PasswordMatch, error) {
 	if len(plain) > MaxLegacyPasswordBytes {
 		return PasswordMatch{}, ErrPasswordTooLong
 	}
@@ -261,7 +291,7 @@ func verifyPasswordWithSem(ctx context.Context, plain, storedHash string, target
 	normalized := NormalizePasswordNFKC(plain)
 
 	if IsBcryptHash(storedHash) {
-		return verifyBcrypt(plain, normalized, storedHash, targetBcryptCost)
+		return verifyBcryptWithOptions(plain, normalized, storedHash, targetBcryptCost, generateUpgrade)
 	}
 
 	if IsBetterAuthScryptHash(storedHash) {
@@ -272,7 +302,7 @@ func verifyPasswordWithSem(ctx context.Context, plain, storedHash string, target
 		if !matched {
 			return PasswordMatch{}, nil
 		}
-		if len(normalized) <= MaxBcryptPasswordBytes {
+		if generateUpgrade && len(normalized) <= MaxBcryptPasswordBytes {
 			upgraded, err := HashBcrypt(normalized, targetBcryptCost)
 			if err != nil {
 				return PasswordMatch{}, err
@@ -283,14 +313,14 @@ func verifyPasswordWithSem(ctx context.Context, plain, storedHash string, target
 				UpgradedHash: upgraded,
 			}, nil
 		}
-		// Exceeds bcrypt's 72-byte limit; accept match without silently truncating.
+		// Exceeds bcrypt's 72-byte limit or upgrade disabled; accept match without hashing.
 		return PasswordMatch{Matched: true}, nil
 	}
 
 	return PasswordMatch{}, nil
 }
 
-func verifyBcrypt(plain, normalized, storedHash string, targetCost int) (PasswordMatch, error) {
+func verifyBcryptWithOptions(plain, normalized, storedHash string, targetCost int, generateUpgrade bool) (PasswordMatch, error) {
 	if len(normalized) > MaxBcryptPasswordBytes && len(plain) > MaxBcryptPasswordBytes {
 		return PasswordMatch{}, ErrPasswordTooLong
 	}
@@ -305,17 +335,19 @@ func verifyBcrypt(plain, normalized, storedHash string, targetCost int) (Passwor
 		return PasswordMatch{}, nil
 	}
 
-	currentCost, err := bcrypt.Cost([]byte(storedHash))
-	if err == nil && currentCost != targetCost {
-		upgraded, err := HashBcrypt(matchedInput, targetCost)
-		if err != nil {
-			return PasswordMatch{}, err
+	if generateUpgrade {
+		currentCost, err := bcrypt.Cost([]byte(storedHash))
+		if err == nil && currentCost != targetCost {
+			upgraded, err := HashBcrypt(matchedInput, targetCost)
+			if err != nil {
+				return PasswordMatch{}, err
+			}
+			return PasswordMatch{
+				Matched:      true,
+				NeedsRehash:  true,
+				UpgradedHash: upgraded,
+			}, nil
 		}
-		return PasswordMatch{
-			Matched:      true,
-			NeedsRehash:  true,
-			UpgradedHash: upgraded,
-		}, nil
 	}
 
 	return PasswordMatch{Matched: true}, nil

@@ -39,7 +39,7 @@ type Config struct {
 	// MaxConcurrentScrypt caps simultaneous scrypt derivations (default 4, clamped 1..64).
 	MaxConcurrentScrypt int
 
-	// BcryptCost is the target bcrypt cost for lazy upgrades and new hashes (default 12).
+	// BcryptCost is the target bcrypt cost for lazy upgrades and new hashes (default bcrypt.DefaultCost = 10).
 	BcryptCost int
 
 	// AllowedRoles restricts imported user roles (default: user, admin, superadmin).

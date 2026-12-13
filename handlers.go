@@ -1,6 +1,7 @@
 package betterauth
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,10 +17,15 @@ import (
 const maxAuthBodyBytes = 1 << 20
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
+	data, err := json.Marshal(payload)
+	if err != nil {
+		status = http.StatusInternalServerError
+		data = []byte(`{"code":"INTERNAL_SERVER_ERROR","message":"Internal server error"}`)
+	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(payload)
+	_, _ = w.Write(append(data, '\n'))
 }
 
 func writeError(w http.ResponseWriter, status int, code, message string) {
@@ -35,6 +41,20 @@ func writeAuthErr(w http.ResponseWriter, err error) {
 		writeError(w, ae.Status, ae.Code, ae.Message)
 		return
 	}
+	switch {
+	case errors.Is(err, ErrPasswordTooLong):
+		writeError(w, http.StatusUnprocessableEntity, "PASSWORD_TOO_LONG", "Password exceeds maximum allowed length")
+		return
+	case errors.Is(err, ErrInvalidScryptHash):
+		writeError(w, http.StatusUnprocessableEntity, "INVALID_SCRYPT_HASH", "Invalid password hash format")
+		return
+	case errors.Is(err, ErrScryptOverloaded):
+		writeError(w, http.StatusServiceUnavailable, "AUTH_OVERLOADED", "Password verification capacity exceeded")
+		return
+	case errors.Is(err, ErrEmailNotConfigured):
+		writeError(w, http.StatusServiceUnavailable, "EMAIL_NOT_CONFIGURED", "Transactional email provider is not configured")
+		return
+	}
 	writeError(w, http.StatusInternalServerError, "INTERNAL_SERVER_ERROR", "Internal server error")
 }
 
@@ -43,8 +63,22 @@ func decodeJSONBody(r *http.Request, dst any) error {
 		return nil
 	}
 	defer r.Body.Close()
-	dec := json.NewDecoder(io.LimitReader(r.Body, maxAuthBodyBytes))
-	if err := dec.Decode(dst); err != nil && !errors.Is(err, io.EOF) {
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxAuthBodyBytes+1))
+	if err != nil {
+		return &AuthError{Status: http.StatusBadRequest, Code: "INVALID_JSON", Message: "Invalid JSON request body"}
+	}
+	if len(raw) > maxAuthBodyBytes {
+		return &AuthError{Status: http.StatusRequestEntityTooLarge, Code: "PAYLOAD_TOO_LARGE", Message: "Request body exceeds maximum allowed size"}
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if err := dec.Decode(dst); err != nil {
+		return &AuthError{Status: http.StatusBadRequest, Code: "INVALID_JSON", Message: "Invalid JSON request body"}
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
 		return &AuthError{Status: http.StatusBadRequest, Code: "INVALID_JSON", Message: "Invalid JSON request body"}
 	}
 	return nil
@@ -253,8 +287,8 @@ func (m *Manager) handleSignUpEmail(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "INVALID_EMAIL", "Please enter a valid email address")
 		return
 	}
-	if len(body.Password) < 8 || len(body.Password) > 128 {
-		writeError(w, http.StatusBadRequest, "PASSWORD_TOO_SHORT", "Password must be between 8 and 128 characters")
+	if pwErr := m.validateNewPassword(body.Password); pwErr != nil {
+		writeAuthErr(w, pwErr)
 		return
 	}
 	if m.Cfg.RequireEmailVerification && m.Cfg.SendMail == nil {
@@ -295,7 +329,7 @@ func (m *Manager) handleSignUpEmail(w http.ResponseWriter, r *http.Request) {
 		imgPtr = &clean
 	}
 
-	passHash, err := m.hashPassword(body.Password)
+	passHash, err := m.hashPassword(r.Context(), body.Password)
 	if err != nil {
 		writeAuthErr(w, err)
 		return
@@ -364,6 +398,7 @@ func (m *Manager) handleSignUpEmail(w http.ResponseWriter, r *http.Request) {
 
 	env, err := m.CreateSession(r.Context(), user.ID, r, nil)
 	if err != nil {
+		m.RollbackCreatedUser(r.Context(), user.ID, user.Email)
 		writeAuthErr(w, err)
 		return
 	}
@@ -376,12 +411,16 @@ func (m *Manager) handleSignUpEmail(w http.ResponseWriter, r *http.Request) {
 
 func (m *Manager) finishCredentialSignIn(w http.ResponseWriter, r *http.Request, user *User, password, callbackURL string, invalidCode string) {
 	acc, err := m.Store.GetCredentialAccount(r.Context(), user.ID)
-	if errors.Is(err, ErrNotFound) || acc == nil {
+	if errors.Is(err, ErrNotFound) {
 		writeError(w, http.StatusUnauthorized, invalidCode, "Invalid credentials")
 		return
 	}
 	if err != nil {
 		writeAuthErr(w, err)
+		return
+	}
+	if acc == nil {
+		writeAuthErr(w, errors.New("betterauth: unexpected nil credential account"))
 		return
 	}
 	matched, err := m.verifyAndMaybeUpgradePassword(r.Context(), acc, password)
@@ -407,6 +446,7 @@ func (m *Manager) finishCredentialSignIn(w http.ResponseWriter, r *http.Request,
 	}
 	env, err := m.CreateSession(r.Context(), user.ID, r, nil)
 	if err != nil {
+		m.RollbackCreatedUser(r.Context(), user.ID, user.Email)
 		writeAuthErr(w, err)
 		return
 	}
@@ -610,8 +650,16 @@ func (m *Manager) handleVerifyEmail(w http.ResponseWriter, r *http.Request) {
 		EmailVerified: &verified,
 		UpdatedAt:     m.now(),
 	})
-	if err != nil {
+	if errors.Is(err, ErrNotFound) {
 		fail("USER_NOT_FOUND", "User not found")
+		return
+	}
+	if err != nil {
+		if wantsJSON {
+			writeAuthErr(w, err)
+			return
+		}
+		http.Redirect(w, r, appendQueryParam(safeCallback, "error", "internal_error"), http.StatusFound)
 		return
 	}
 
@@ -692,8 +740,8 @@ func (m *Manager) handleResetPassword(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "INVALID_TOKEN", "Reset token is required")
 		return
 	}
-	if len(body.NewPassword) < 8 || len(body.NewPassword) > 128 {
-		writeError(w, http.StatusBadRequest, "PASSWORD_TOO_SHORT", "Password must be between 8 and 128 characters")
+	if pwErr := m.validateNewPassword(body.NewPassword); pwErr != nil {
+		writeAuthErr(w, pwErr)
 		return
 	}
 
@@ -713,7 +761,7 @@ func (m *Manager) handleResetPassword(w http.ResponseWriter, r *http.Request) {
 	}
 
 	userID := strings.TrimSpace(v.Value)
-	newHash, err := m.hashPassword(body.NewPassword)
+	newHash, err := m.hashPassword(r.Context(), body.NewPassword)
 	if err != nil {
 		writeAuthErr(w, err)
 		return
@@ -762,17 +810,21 @@ func (m *Manager) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeAuthErr(w, err)
 		return
 	}
-	if len(body.NewPassword) < 8 || len(body.NewPassword) > 128 {
-		writeError(w, http.StatusBadRequest, "PASSWORD_TOO_SHORT", "Password must be between 8 and 128 characters")
+	if pwErr := m.validateNewPassword(body.NewPassword); pwErr != nil {
+		writeAuthErr(w, pwErr)
 		return
 	}
 	acc, err := m.Store.GetCredentialAccount(r.Context(), env.User.ID)
-	if errors.Is(err, ErrNotFound) || acc == nil {
+	if errors.Is(err, ErrNotFound) {
 		writeError(w, http.StatusBadRequest, "CREDENTIAL_ACCOUNT_NOT_FOUND", "No password-based account found")
 		return
 	}
 	if err != nil {
 		writeAuthErr(w, err)
+		return
+	}
+	if acc == nil {
+		writeAuthErr(w, errors.New("betterauth: unexpected nil credential account"))
 		return
 	}
 	matched, err := m.verifyAndMaybeUpgradePassword(r.Context(), acc, body.CurrentPassword)
@@ -784,7 +836,7 @@ func (m *Manager) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "INVALID_PASSWORD", "Current password is incorrect")
 		return
 	}
-	newHash, err := m.hashPassword(body.NewPassword)
+	newHash, err := m.hashPassword(r.Context(), body.NewPassword)
 	if err != nil {
 		writeAuthErr(w, err)
 		return
@@ -814,11 +866,11 @@ func (m *Manager) handleSetPassword(w http.ResponseWriter, r *http.Request) {
 		writeAuthErr(w, err)
 		return
 	}
-	if len(body.NewPassword) < 8 || len(body.NewPassword) > 128 {
-		writeError(w, http.StatusBadRequest, "PASSWORD_TOO_SHORT", "Password must be between 8 and 128 characters")
+	if pwErr := m.validateNewPassword(body.NewPassword); pwErr != nil {
+		writeAuthErr(w, pwErr)
 		return
 	}
-	newHash, err := m.hashPassword(body.NewPassword)
+	newHash, err := m.hashPassword(r.Context(), body.NewPassword)
 	if err != nil {
 		writeAuthErr(w, err)
 		return
@@ -910,7 +962,13 @@ func (m *Manager) handleVerifyChangeEmail(w http.ResponseWriter, r *http.Request
 		EmailVerified: &verified,
 		UpdatedAt:     m.now(),
 	}); err != nil {
-		http.Redirect(w, r, appendQueryParam(safeCB, "error", "email_taken"), http.StatusFound)
+		errCode := "internal_error"
+		if errors.Is(err, ErrConflict) {
+			errCode = "email_taken"
+		} else if errors.Is(err, ErrNotFound) {
+			errCode = "user_not_found"
+		}
+		http.Redirect(w, r, appendQueryParam(safeCB, "error", errCode), http.StatusFound)
 		return
 	}
 	http.Redirect(w, r, safeCB, http.StatusFound)
@@ -1219,8 +1277,19 @@ func (m *Manager) handleSocialStart(w http.ResponseWriter, r *http.Request, isLi
 		q.Set("response_type", "code")
 	}
 
+	authURL, err := url.Parse(authBase)
+	if err != nil {
+		writeAuthErr(w, err)
+		return
+	}
+	params := authURL.Query()
+	for k, vals := range q {
+		params[k] = vals
+	}
+	authURL.RawQuery = params.Encode()
+
 	writeJSON(w, http.StatusOK, map[string]any{
-		"url":      authBase + "?" + q.Encode(),
+		"url":      authURL.String(),
 		"redirect": true,
 	})
 }
@@ -1994,6 +2063,9 @@ func (m *Manager) handleAdminRemoveUser(w http.ResponseWriter, r *http.Request) 
 		writeAuthErr(w, err)
 		return
 	}
-	m.RollbackCreatedUser(r.Context(), u.ID, u.Email)
+	if err := m.deleteUserRecords(r.Context(), u.ID, u.Email); err != nil {
+		writeAuthErr(w, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]bool{"success": true})
 }
